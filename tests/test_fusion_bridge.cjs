@@ -123,7 +123,7 @@ test('Fusion custom-map uploads are automatically persisted', () => {
   const main = fs.readFileSync(path.join(root, 'web/js/main.js'), 'utf8');
   assert.match(
     main,
-    /textureInput\.addEventListener\('change',[\s\S]*if \(FUSION_HOSTED\) await _saveCustomMapEntry\(activeMapEntry\)/,
+    /textureInput\.addEventListener\('change',[\s\S]*if \(FUSION_HOSTED\) \{\s*await _saveCustomMapEntry\(entry\)/,
   );
   assert.match(main, /customMapSaveBtn\.addEventListener\('click',[\s\S]*_saveCustomMapEntry\(_lastCustomMap\)/);
   assert.match(
@@ -160,7 +160,7 @@ test('slow startup gives guidance but still recovers', async () => {
 
 test('exportSTL returns the native save promise and preserves binary output', async () => {
   const code = fs.readFileSync(path.join(root, 'web/js/exporter.js'), 'utf8')
-    .replace(/^import .*;\n/gm, '').replace(/export function/g, 'function');
+    .replace(/^import .*;\n/gm, '').replace(/\bexport (?=(?:async )?function)/g, '');
   let savedBuffer, resolve;
   const expected = new Promise(r => {resolve = r;});
   const context = {globalThis: {bumpMeshFusionBridge: {saveBinary(buffer) {savedBuffer = buffer; return expected;}}}};
@@ -176,4 +176,42 @@ test('exportSTL returns the native save promise and preserves binary output', as
   assert.match(main, /saveResult = await exportSTL\(/);
   assert.match(main, /saveResult = await export3MF\(/);
   assert.match(main, /saveResult\?\.status === 'cancelled'/);
+});
+
+test('streamed 3MF goes to the native save dialog and propagates cancel', async () => {
+  const code = fs.readFileSync(path.join(root, 'web/js/exporter.js'), 'utf8')
+    .replace(/^import .*;\n/gm, '').replace(/\bexport (?=(?:async )?function)/g, '');
+  const blob = new Blob(['3MF fixture']);
+  let finish;
+  let calls = 0;
+  const context = {
+    strToU8: value => new TextEncoder().encode(value),
+    QuantizedPointMap: class {
+      inserted = true;
+      getOrSet(_x, _y, _z, id) { return id; }
+    },
+    async zipChunks(entries, shouldAbort) {
+      assert.equal(shouldAbort(), false);
+      assert.equal(entries[2][0], '3D/3dmodel.model');
+      return blob;
+    },
+    globalThis: {bumpMeshFusionBridge: {saveBinary(data, filename) {
+      calls++;
+      assert.equal(data, blob);
+      assert.equal(filename, 'part.3mf');
+      return new Promise(resolve => { finish = resolve; });
+    }}},
+  };
+  vm.createContext(context);
+  vm.runInContext(code, context);
+  const geometry = {attributes: {position: {array: new Float32Array([0,0,0, 1,0,0, 0,1,0])}}};
+  let settled = false;
+  const pending = context.export3MF(geometry, 'part.3mf').finally(() => { settled = true; });
+  await tick();
+  assert.equal(calls, 1);
+  assert.equal(settled, false);
+  finish({status: 'cancelled'});
+  assert.equal((await pending).status, 'cancelled');
+  await assert.rejects(context.export3MF(geometry, 'part.3mf', () => true), /Aborted/);
+  assert.equal(calls, 1);
 });

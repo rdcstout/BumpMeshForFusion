@@ -85,7 +85,8 @@ This project incorporates BumpMesh and is licensed under AGPL-3.0-only. See
 
 The bundled BumpMesh web application is based on
 [CNCKitchen/stlTexturizer](https://github.com/CNCKitchen/stlTexturizer), commit
-`a6ac179149b8a17c71a9469dd4cb6f866c0c01d1`.
+release [v1.5.3](https://github.com/CNCKitchen/stlTexturizer/tree/v1.5.3),
+commit `9b149c09263f9df95e17d6b69bb89bc265e3b7fa`.
 
 ## Contribution and security policies
 

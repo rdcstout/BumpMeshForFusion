@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.5
+
+- Update the bundled BumpMesh to upstream 1.5.3, including Stamp mode, Outline Wrap, texture layers, and export fixes.
+
 ## 0.1.4
 
 - Add a persistent My Maps library to the Fusion add-in. Custom maps are saved

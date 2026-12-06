@@ -17,48 +17,22 @@ const yieldFrame = () => new Promise(r => setTimeout(r, 0));
 // ── Fast diagnostics ─────────────────────────────────────────────────────────
 
 /**
- * Count disconnected mesh shells via BFS on the adjacency graph.
- * @param {Array<Array<{neighbor:number}>>} adjacency - from buildAdjacency
- * @param {number} triCount
- * @returns {number} number of disconnected components
- */
-function countShells(adjacency, triCount) {
-  const visited = new Uint8Array(triCount);
-  let shellCount = 0;
-  for (let seed = 0; seed < triCount; seed++) {
-    if (visited[seed]) continue;
-    shellCount++;
-    const queue = [seed];
-    visited[seed] = 1;
-    let head = 0;
-    while (head < queue.length) {
-      const cur = queue[head++];
-      const neighbors = adjacency[cur];
-      if (!neighbors) continue;
-      for (const { neighbor } of neighbors) {
-        if (!visited[neighbor]) {
-          visited[neighbor] = 1;
-          queue.push(neighbor);
-        }
-      }
-    }
-  }
-  return shellCount;
-}
-
-/**
  * Run all fast mesh diagnostics (synchronous, negligible cost on top of
- * buildAdjacency which the caller already performed).
+ * buildAdjacency which the caller already performed — it also computes the
+ * shells, over every face of each edge).
  *
- * @param {{ adjacency, openEdgeCount:number, nonManifoldEdgeCount:number }} adjData
+ * @param {{ openEdgeCount:number, nonManifoldEdgeCount:number, shellCount:number, shellId:Int32Array }} adjData
  * @param {number} triCount
- * @returns {{ openEdges:number, nonManifoldEdges:number, shellCount:number }}
+ * @returns {{ openEdges:number, nonManifoldEdges:number, shellCount:number, shellIds:Int32Array, triCount:number }}
+ *   shellIds[t] = 0-based shell of triangle t (-1 for weld-collapsed slivers)
  */
 export function runFastDiagnostics(adjData, triCount) {
   return {
     openEdges: adjData.openEdgeCount,
     nonManifoldEdges: adjData.nonManifoldEdgeCount,
-    shellCount: countShells(adjData.adjacency, triCount),
+    shellCount: adjData.shellCount,
+    shellIds: adjData.shellId,
+    triCount,
   };
 }
 
@@ -71,9 +45,12 @@ export function runFastDiagnostics(adjData, triCount) {
  *
  * @param {THREE.BufferGeometry} geometry
  * @param {{ get:() => number }} token  - abort when token.get() !== startValue
- * @returns {Promise<number>} count of intersecting triangle pairs
+ * @param {Int32Array|null} shellIds  - per-triangle shell (from runFastDiagnostics);
+ *   pairs from different shells are counted separately — separate parts that
+ *   touch intersect harmlessly where the CAD tessellated each side on its own
+ * @returns {Promise<{count:number, faces:Set<number>, bodyCount:number, bodyFaces:Set<number>}|-1>}
  */
-async function findIntersectingTriangles(geometry, token) {
+async function findIntersectingTriangles(geometry, token, shellIds) {
   const startToken = token.get();
   const pos = geometry.attributes.position.array;
   const triCount = pos.length / 9;
@@ -146,43 +123,54 @@ async function findIntersectingTriangles(geometry, token) {
       for (let iy = iy0; iy <= iy1; iy++) {
         for (let iz = iz0; iz <= iz1; iz++) {
           const k = cellKey(ix, iy, iz);
-          let list = grid.get(k);
-          if (!list) { list = []; grid.set(k, list); }
-          list.push(t);
+          let cell = grid.get(k);
+          if (!cell) { cell = { ix, iy, iz, tris: [] }; grid.set(k, cell); }
+          cell.tris.push(t);
         }
       }
     }
   }
 
-  // Narrow phase: test candidate pairs from same grid cells
-  const testedPairs = new Set();
+  // Narrow phase: test candidate pairs from same grid cells. A pair shares
+  // every cell its AABB overlap spans, so test it only in the cell holding
+  // the overlap's min corner — both triangles are always in that one. (A
+  // global "tested pairs" Set overflowed V8's Set size limit on big textured
+  // meshes with long preserved triangles spanning thousands of cells.)
   let intersectCount = 0;
+  let bodyIntersectCount = 0;
   let pairsTested = 0;
   const intersectFaces = new Set();
+  const bodyIntersectFaces = new Set();
 
-  for (const [, tris] of grid) {
+  for (const [, { ix, iy, iz, tris }] of grid) {
     for (let i = 0; i < tris.length; i++) {
       for (let j = i + 1; j < tris.length; j++) {
         const tA = tris[i], tB = tris[j];
         const a = Math.min(tA, tB), b = Math.max(tA, tB);
-        const pairKey = a * triCount + b;
-
-        if (testedPairs.has(pairKey)) continue;
-        testedPairs.add(pairKey);
-
-        // Skip triangles sharing any vertex (topological neighbors)
-        if (sharesVertex(a, b)) continue;
 
         // AABB overlap test
         if (minX[a] > maxX[b] || minX[b] > maxX[a] ||
             minY[a] > maxY[b] || minY[b] > maxY[a] ||
             minZ[a] > maxZ[b] || minZ[b] > maxZ[a]) continue;
 
+        if (Math.floor(Math.max(minX[a], minX[b]) * invCell) !== ix ||
+            Math.floor(Math.max(minY[a], minY[b]) * invCell) !== iy ||
+            Math.floor(Math.max(minZ[a], minZ[b]) * invCell) !== iz) continue;
+
+        // Skip triangles sharing any vertex (topological neighbors)
+        if (sharesVertex(a, b)) continue;
+
         // SAT triangle-triangle intersection
         if (trianglesIntersectSAT(pos, a, b)) {
-          intersectCount++;
-          intersectFaces.add(a);
-          intersectFaces.add(b);
+          if (shellIds && shellIds[a] !== shellIds[b]) {
+            bodyIntersectCount++;
+            bodyIntersectFaces.add(a);
+            bodyIntersectFaces.add(b);
+          } else {
+            intersectCount++;
+            intersectFaces.add(a);
+            intersectFaces.add(b);
+          }
         }
 
         if (++pairsTested % 10000 === 0) {
@@ -193,7 +181,7 @@ async function findIntersectingTriangles(geometry, token) {
     }
   }
 
-  return { count: intersectCount, faces: intersectFaces };
+  return { count: intersectCount, faces: intersectFaces, bodyCount: bodyIntersectCount, bodyFaces: bodyIntersectFaces };
 }
 
 /**
@@ -233,41 +221,69 @@ function trianglesIntersectSAT(pos, tA, tB) {
   const nBy = eB0z*eB2x - eB0x*eB2z;
   const nBz = eB0x*eB2y - eB0y*eB2x;
 
-  // Helper: project 6 vertices onto axis, return true if separated
-  function separated(ax, ay, az) {
+  // The axis tests run in coordinates relative to a0 and on unit axes, so the
+  // tolerance below is a length in model units: the same for a model far from
+  // the origin and for triangles of any size (issue #160).
+  const a1lx = a1x-a0x, a1ly = a1y-a0y, a1lz = a1z-a0z;
+  const a2lx = a2x-a0x, a2ly = a2y-a0y, a2lz = a2z-a0z;
+  const b0lx = b0x-a0x, b0ly = b0y-a0y, b0lz = b0z-a0z;
+  const b1lx = b1x-a0x, b1ly = b1y-a0y, b1lz = b1z-a0z;
+  const b2lx = b2x-a0x, b2ly = b2y-a0y, b2lz = b2z-a0z;
+
+  // Intervals closer than this count as touching, not separated: rounding
+  // noise at the size of the pair.
+  const tol = 1e-8 * Math.max(
+    Math.abs(a1lx), Math.abs(a1ly), Math.abs(a1lz), Math.abs(a2lx), Math.abs(a2ly), Math.abs(a2lz),
+    Math.abs(b0lx), Math.abs(b0ly), Math.abs(b0lz), Math.abs(b1lx), Math.abs(b1ly), Math.abs(b1lz),
+    Math.abs(b2lx), Math.abs(b2ly), Math.abs(b2lz));
+
+  const lenSqA = [
+    eA0x*eA0x + eA0y*eA0y + eA0z*eA0z,
+    eA1x*eA1x + eA1y*eA1y + eA1z*eA1z,
+    eA2x*eA2x + eA2y*eA2y + eA2z*eA2z];
+  const lenSqB = [
+    eB0x*eB0x + eB0y*eB0y + eB0z*eB0z,
+    eB1x*eB1x + eB1y*eB1y + eB1z*eB1z,
+    eB2x*eB2x + eB2y*eB2y + eB2z*eB2z];
+
+  // Helper: project the 6 vertices onto the axis, return true if separated.
+  // refSq = |u|²·|v|² of the two edges the axis is the cross product of.
+  function separated(ax, ay, az, refSq) {
     const lenSq = ax*ax + ay*ay + az*az;
-    if (lenSq < 1e-20) return false; // degenerate axis, skip
+    // Parallel edges or a zero-length one: no direction to normalise, skip
+    if (!(lenSq > 1e-20 * refSq)) return false;
+    const inv = 1 / Math.sqrt(lenSq);
 
-    const pA0 = a0x*ax + a0y*ay + a0z*az;
-    const pA1 = a1x*ax + a1y*ay + a1z*az;
-    const pA2 = a2x*ax + a2y*ay + a2z*az;
-    const pB0 = b0x*ax + b0y*ay + b0z*az;
-    const pB1 = b1x*ax + b1y*ay + b1z*az;
-    const pB2 = b2x*ax + b2y*ay + b2z*az;
+    const pA1 = (a1lx*ax + a1ly*ay + a1lz*az) * inv;
+    const pA2 = (a2lx*ax + a2ly*ay + a2lz*az) * inv;
+    const pB0 = (b0lx*ax + b0ly*ay + b0lz*az) * inv;
+    const pB1 = (b1lx*ax + b1ly*ay + b1lz*az) * inv;
+    const pB2 = (b2lx*ax + b2ly*ay + b2lz*az) * inv;
 
-    const minA = Math.min(pA0, pA1, pA2), maxA = Math.max(pA0, pA1, pA2);
+    // a0 is the local origin: it projects to 0
+    const minA = Math.min(0, pA1, pA2), maxA = Math.max(0, pA1, pA2);
     const minB = Math.min(pB0, pB1, pB2), maxB = Math.max(pB0, pB1, pB2);
 
-    // Use a relative epsilon for the overlap test
-    const eps = 1e-8 * Math.max(Math.abs(maxA), Math.abs(maxB), Math.abs(minA), Math.abs(minB), 1);
-    return maxA < minB - eps || maxB < minA - eps;
+    return maxA < minB - tol || maxB < minA - tol;
   }
 
   // Test face normal of A
-  if (separated(nAx, nAy, nAz)) return false;
+  if (separated(nAx, nAy, nAz, lenSqA[0] * lenSqA[2])) return false;
   // Test face normal of B
-  if (separated(nBx, nBy, nBz)) return false;
+  if (separated(nBx, nBy, nBz, lenSqB[0] * lenSqB[2])) return false;
 
   // 9 edge cross products
   const edgesA = [[eA0x,eA0y,eA0z],[eA1x,eA1y,eA1z],[eA2x,eA2y,eA2z]];
   const edgesB = [[eB0x,eB0y,eB0z],[eB1x,eB1y,eB1z],[eB2x,eB2y,eB2z]];
 
-  for (const eA of edgesA) {
-    for (const eB of edgesB) {
+  for (let i = 0; i < 3; i++) {
+    const eA = edgesA[i];
+    for (let j = 0; j < 3; j++) {
+      const eB = edgesB[j];
       const cx = eA[1]*eB[2] - eA[2]*eB[1];
       const cy = eA[2]*eB[0] - eA[0]*eB[2];
       const cz = eA[0]*eB[1] - eA[1]*eB[0];
-      if (separated(cx, cy, cz)) return false;
+      if (separated(cx, cy, cz, lenSqA[i] * lenSqB[j])) return false;
     }
   }
 
@@ -300,14 +316,8 @@ function trianglesIntersectSAT(pos, tA, tB) {
 
   // Tolerance: a small fraction of the smaller triangle's longest edge.
   // This catches touching/grazing without missing real penetrations.
-  const maxEdgeA = Math.max(
-    eA0x*eA0x + eA0y*eA0y + eA0z*eA0z,
-    eA1x*eA1x + eA1y*eA1y + eA1z*eA1z,
-    eA2x*eA2x + eA2y*eA2y + eA2z*eA2z);
-  const maxEdgeB = Math.max(
-    eB0x*eB0x + eB0y*eB0y + eB0z*eB0z,
-    eB1x*eB1x + eB1y*eB1y + eB1z*eB1z,
-    eB2x*eB2x + eB2y*eB2y + eB2z*eB2z);
+  const maxEdgeA = Math.max(lenSqA[0], lenSqA[1], lenSqA[2]);
+  const maxEdgeB = Math.max(lenSqB[0], lenSqB[1], lenSqB[2]);
   const eps = 1e-4 * Math.sqrt(Math.min(maxEdgeA, maxEdgeB));
 
   // B must straddle A's plane: needs verts on both sides beyond tolerance
@@ -383,19 +393,23 @@ async function findOverlappingTriangles(geometry, token) {
  *
  * @param {THREE.BufferGeometry} geometry
  * @param {{ get:() => number }} token  - abort guard
- * @returns {Promise<{ intersectingPairs:number, overlappingPairs:number, overlapFaces:Set<number> }|null>}
+ * @param {Int32Array|null} [shellIds]  - per-triangle shell, to split off
+ *          intersections between separate bodies (bodyIntersectingPairs)
+ * @returns {Promise<{ intersectingPairs:number, bodyIntersectingPairs:number, overlappingPairs:number, overlapFaces:Set<number> }|null>}
  *          null if aborted
  */
-export async function runExpensiveDiagnostics(geometry, token) {
+export async function runExpensiveDiagnostics(geometry, token, shellIds = null) {
   const overlapResult = await findOverlappingTriangles(geometry, token);
   if (overlapResult === -1) return null;
 
-  const intersectResult = await findIntersectingTriangles(geometry, token);
+  const intersectResult = await findIntersectingTriangles(geometry, token, shellIds);
   if (intersectResult === -1) return null;
 
   return {
     intersectingPairs: intersectResult.count,
     intersectFaces: intersectResult.faces,
+    bodyIntersectingPairs: intersectResult.bodyCount,
+    bodyIntersectFaces: intersectResult.bodyFaces,
     overlappingPairs: overlapResult.count,
     overlapFaces: overlapResult.faces,
   };
@@ -432,6 +446,9 @@ export function getEdgePositions(geometry) {
   const edgeMap = new Map();
   for (let t = 0; t < triCount; t++) {
     const base = t * 3;
+    // Skip weld-collapsed slivers, exactly like buildAdjacency's counts (#109).
+    const a = vertId[base], b = vertId[base + 1], c = vertId[base + 2];
+    if (a === b || b === c || a === c) continue;
     for (let e = 0; e < 6; e += 2) {
       const vi0 = base + edgePairs[e], vi1 = base + edgePairs[e + 1];
       const ek = numEdgeKey(vertId[vi0], vertId[vi1]);
@@ -465,38 +482,4 @@ export function getEdgePositions(geometry) {
     open: new Float32Array(openList),
     nonManifold: new Float32Array(nmList),
   };
-}
-
-/**
- * Return per-triangle shell ID (0-based) via BFS on the adjacency graph.
- *
- * @param {Array<Array<{neighbor:number}>>} adjacency
- * @param {number} triCount
- * @returns {Uint32Array}  shellId[t] = 0-based shell index for triangle t
- */
-export function getShellAssignments(adjacency, triCount) {
-  const shellId = new Uint32Array(triCount); // default 0
-  const visited = new Uint8Array(triCount);
-  let nextShell = 0;
-  for (let seed = 0; seed < triCount; seed++) {
-    if (visited[seed]) continue;
-    const id = nextShell++;
-    const queue = [seed];
-    visited[seed] = 1;
-    shellId[seed] = id;
-    let head = 0;
-    while (head < queue.length) {
-      const cur = queue[head++];
-      const neighbors = adjacency[cur];
-      if (!neighbors) continue;
-      for (const { neighbor } of neighbors) {
-        if (!visited[neighbor]) {
-          visited[neighbor] = 1;
-          shellId[neighbor] = id;
-          queue.push(neighbor);
-        }
-      }
-    }
-  }
-  return shellId;
 }

@@ -18,8 +18,23 @@
  * @param {object} input
  *   positions     Float32Array  non-indexed triangle soup (xyz per vertex)
  *   faceWeights   Float32Array|null  per-vertex exclusion weights
+ *   softExclude   Float32Array|null  per-vertex soft-brush exclusion amount
+ *                 (softMask.js), interpolated onto the refined mesh
  *   imageData     ImageData-like {data, width, height}
  *   imgWidth, imgHeight  texture dimensions
+ *   layers        optional, several textures composited per vertex
+ *                 (displacement.js applyDisplacementLayers). Replaces
+ *                 imageData/imgWidth/imgHeight/softExclude; faceWeights then
+ *                 marks the faces NO layer textures. Each entry:
+ *                   imageData, imgWidth, imgHeight, settings (per-layer),
+ *                   exclude   Float32Array|null per-corner exclusion on the
+ *                             SOURCE mesh (1 = untextured), carried onto the
+ *                             refined mesh through the parent-face map
+ *                   hardFaces Uint8Array|null per source face, 1 = fully
+ *                             untextured by the layer's hard mask
+ *                   blendAdd  boolean
+ *                   stampDepth  a stamp's occlusion depth map
+ *                             (mapping.js buildStampDepth) or null
  *   settings      plain settings snapshot (structured-clone safe)
  *   bounds        {min,max,size,center} as {x,y,z} objects or Vector3s
  *   regularizeOpts  opts object for regularizeMesh
@@ -40,9 +55,10 @@ import { THREE } from './threeCompat.js';
 import { QuantizedPointMap } from './meshIndex.js';
 import { subdivide } from './subdivision.js';
 import { regularizeMesh } from './regularize.js';
-import { applyDisplacement } from './displacement.js';
+import { applyDisplacement, applyDisplacementLayers } from './displacement.js';
 import { decimate } from './decimation.js';
-import { resolveTJunctions, countEdgeDefects, countAreaSlivers } from './meshRepair.js';
+import { resolveTJunctions, countEdgeDefects, countAreaSlivers, collapseNeedleEdges, remapPipelineInput } from './meshRepair.js';
+import { interpolateFromParents } from './softMask.js';
 
 const yieldFrame = () => new Promise(r => setTimeout(r, 0));
 
@@ -193,8 +209,13 @@ export function snapBottomToFlat(geometry, bottomZ, tol = 0.1) {
   return dirtyTris;
 }
 
-export async function runExportPipeline(input, onEvent = () => {}, shouldAbort = () => false) {
-  const { settings, regularizeOpts } = input;
+export async function runExportPipeline(rawInput, onEvent = () => {}, shouldAbort = () => false) {
+  const { settings, regularizeOpts } = rawInput;
+  // Needles (a long triangle a fraction of a micrometre wide) would refine into
+  // vertices closer than the weld cell: degenerate triangles, non-manifold
+  // edges and a scar along the needle. Collapse their short edges first.
+  const needles = collapseNeedleEdges(rawInput.positions, settings.refineLength);
+  const input = needles ? remapPipelineInput(rawInput, needles.positions, needles.keep) : rawInput;
   const mode = input.mode === 'bake' ? 'bake' : 'export';
   const bounds = reviveBounds(input.bounds);
 
@@ -220,13 +241,19 @@ export async function runExportPipeline(input, onEvent = () => {}, shouldAbort =
     ));
     if (shouldAbort()) return null;
 
+    // Soft-brush paint (and every layer's mask) reaches the refined mesh
+    // through the parent-face map, so it needs real parents in export mode too.
+    const layers = Array.isArray(input.layers) && input.layers.length ? input.layers : null;
+    const trackParents = mode === 'bake' || !!input.softExclude || !!layers;
+
     // Regularize sub-slivers, then re-subdivide stretched edges. Skipped when
-    // the Advanced toggle is off. Export mode passes a zero parent map (it
-    // doesn't consume parents); bake mode threads + composes the real one.
+    // the Advanced toggle is off. Without parent tracking a zero parent map
+    // is passed (nothing consumes it); otherwise the real one is threaded
+    // through and composed.
     if (settings.regularizeEnabled) {
       onEvent('regularize', 0);
       await yieldFrame();
-      const regParents = mode === 'bake'
+      const regParents = trackParents
         ? faceParentId
         : new Int32Array(subdivided.attributes.position.count / 3);
       const reg = regularizeMesh(subdivided, regParents, settings.refineLength, regularizeOpts);
@@ -239,7 +266,7 @@ export async function runExportPipeline(input, onEvent = () => {}, shouldAbort =
         secondPassWeights, { fast: false }
       );
       reg.geometry.dispose();
-      if (mode === 'bake') {
+      if (trackParents) {
         const composed = new Int32Array(resubParents.length);
         for (let i = 0; i < resubParents.length; i++) {
           composed[i] = reg.faceParentId[resubParents[i]];
@@ -250,18 +277,47 @@ export async function runExportPipeline(input, onEvent = () => {}, shouldAbort =
     }
     if (shouldAbort()) return null;
 
+    if (input.softExclude) {
+      subdivided.setAttribute('softExclude', new THREE.BufferAttribute(interpolateFromParents(
+        subdivided.attributes.position.array, faceParentId, input.positions, input.softExclude
+      ), 1));
+    }
+
     const subTriCount = subdivided.attributes.position.count / 3;
     onEvent('displace', 0, { triCount: subTriCount });
     await yieldFrame();
-    displaced = applyDisplacement(
-      subdivided,
-      input.imageData,
-      input.imgWidth,
-      input.imgHeight,
-      settings,
-      bounds,
-      (p) => onEvent('displace', p, { triCount: subTriCount })
-    );
+    if (layers) {
+      // Carry each layer's mask from the source mesh onto the refined one:
+      // per-corner exclusion by barycentric interpolation inside the parent
+      // triangle (exact for uniform parents), hard-mask flags by parent.
+      const subPos = subdivided.attributes.position.array;
+      const refined = layers.map((l) => {
+        let hardFaces = null;
+        if (l.hardFaces) {
+          hardFaces = new Uint8Array(faceParentId.length);
+          for (let i = 0; i < hardFaces.length; i++) hardFaces[i] = l.hardFaces[faceParentId[i]];
+        }
+        return {
+          imageData: l.imageData, imgWidth: l.imgWidth, imgHeight: l.imgHeight,
+          settings: l.settings, blendAdd: !!l.blendAdd, hardFaces, stampDepth: l.stampDepth || null,
+          exclude: l.exclude ? interpolateFromParents(subPos, faceParentId, input.positions, l.exclude) : null,
+        };
+      });
+      displaced = applyDisplacementLayers(
+        subdivided, refined, settings, bounds,
+        (p) => onEvent('displace', p, { triCount: subTriCount })
+      );
+    } else {
+      displaced = applyDisplacement(
+        subdivided,
+        input.imageData,
+        input.imgWidth,
+        input.imgHeight,
+        settings,
+        bounds,
+        (p) => onEvent('displace', p, { triCount: subTriCount })
+      );
+    }
     if (shouldAbort()) return null;
 
     // Preserve-untextured (beta): capture the per-face exclusion mask before
@@ -302,7 +358,11 @@ export async function runExportPipeline(input, onEvent = () => {}, shouldAbort =
         (p) => onEvent('decimate', p, { from: dispTriCount, needsDecimation }),
         settings.harvestFlatFaces,
         settings.harvestTol,
-        lockedFaces
+        lockedFaces,
+        // releaseInput: `displaced` is disposed on the next line and never read
+        // again, so decimate may drop its buffers as soon as it has indexed
+        // them instead of holding them for the whole collapse loop.
+        true
       );
       // Capture before repair replaces the geometry (userData isn't carried over).
       lockedOverBudget = !!finalGeometry.userData.lockedOverBudget;
@@ -315,7 +375,10 @@ export async function runExportPipeline(input, onEvent = () => {}, shouldAbort =
     if (settings.bottomAngleLimit > 0) {
       clampBelowBottom(finalGeometry, bounds.min.z);
     }
-    if (settings.smoothBottom) {
+    // Bottom faces = 0 means the bed face is textured on purpose; the snap
+    // would flatten that texture again (#126). Gate it here, not only in the
+    // UI, so loaded projects with smoothBottom:true + limit 0 behave too.
+    if (settings.smoothBottom && settings.bottomAngleLimit > 0) {
       snapBottomToFlat(finalGeometry, bounds.min.z, 0.1);
     }
 
@@ -339,6 +402,11 @@ export async function runExportPipeline(input, onEvent = () => {}, shouldAbort =
         tris: after.tris,
       };
       if (shouldAbort()) return null;
+    }
+
+    // Bake parents index the caller's triangles, not the needle-cleaned ones.
+    if (mode === 'bake' && needles && faceParentId) {
+      for (let i = 0; i < faceParentId.length; i++) faceParentId[i] = needles.keep[faceParentId[i]];
     }
 
     done = true;

@@ -32,7 +32,7 @@
  * @returns {THREE.BufferGeometry}  repaired non-indexed geometry
  */
 import { THREE } from './threeCompat.js';
-import { QuantizedPointMap } from './meshIndex.js';
+import { QuantizedPointMap, IntPairMap } from './meshIndex.js';
 
 /**
  * Count open (1-face) and non-manifold (3+-face) edges of a non-indexed geometry,
@@ -46,19 +46,40 @@ export function countEdgeDefects(geometry, Q = 1e4) {
   for (let i = 0; i < n * 3; i++) {
     id[i] = vmap.getOrSet(p[i*3], p[i*3+1], p[i*3+2], vmap.size);
   }
-  const ec = new Map();
+  // Exact integer pair keys over typed arrays. The previous implementation
+  // packed each edge as `x * 4294967296 + y` into a JS number and counted in a
+  // Map, which failed twice on large exports:
+  //
+  //   * float64 holds x * 2^32 + y exactly only up to x = 2^21 = 2,097,152
+  //     vertices. Beyond that distinct edges share a key and their incidence
+  //     counts add, so the `> 2` test fires on a perfectly manifold mesh —
+  //     measured on a torus that is manifold by construction, 2.52 M vertices
+  //     reported 210,422 phantom non-manifold edges and 3.74 M reported
+  //     819,608. Exports were being declared broken when they were fine.
+  //   * a JS Map throws past V8's ~16.7 M entry cap, i.e. above ~11 M
+  //     triangles, which the pipeline can now reach.
+  const edges = new IntPairMap(Math.max(16, n * 2));
+  let nE = 0;
+  let counts = new Int32Array(n * 3 + 16);
   for (let t = 0; t < n; t++) {
     const a = id[t*3], b = id[t*3+1], c = id[t*3+2];
     if (a === b || b === c || a === c) continue;
-    const tri = [a, b, c];
     for (let e = 0; e < 3; e++) {
-      const x = tri[e], y = tri[(e+1)%3];
-      const key = x < y ? x * 4294967296 + y : y * 4294967296 + x;
-      ec.set(key, (ec.get(key) || 0) + 1);
+      const x = e === 0 ? a : e === 1 ? b : c;
+      const y = e === 0 ? b : e === 1 ? c : a;
+      const lo = x < y ? x : y, hi = x < y ? y : x;
+      const s = edges.getOrSet(lo, hi, nE);
+      if (edges.inserted) {
+        if (nE >= counts.length) {
+          const g = new Int32Array(counts.length * 2); g.set(counts); counts = g;
+        }
+        nE++;
+      }
+      counts[s]++;
     }
   }
   let open = 0, nonManifold = 0;
-  for (const c of ec.values()) { if (c === 1) open++; else if (c > 2) nonManifold++; }
+  for (let i = 0; i < nE; i++) { if (counts[i] === 1) open++; else if (counts[i] > 2) nonManifold++; }
   return { open, nonManifold, tris: n };
 }
 
@@ -133,21 +154,50 @@ export function resolveTJunctions(geometry, opts = {}) {
     faces.push([a, b, c]);
   }
 
-  const ekey = (a, b) => (a < b ? a * 4294967296 + b : b * 4294967296 + a);
-
   for (let iter = 0; iter < maxIters; iter++) {
-    // Edge → adjacent-face count + sample.
-    const eCount = new Map();
+    // Edge → adjacent-face count, in a dense table keyed on the EXACT integer
+    // pair. The previous key packed the pair into one JS number as
+    // `a * 4294967296 + b`, which float64 represents exactly only while the
+    // product stays inside 2^53 — i.e. up to a = 2^21 = 2,097,152 vertices.
+    // Above that distinct edges land on the same key and their counts merge,
+    // which here is a CORRECTNESS bug and not merely a reporting one: a real
+    // boundary edge (count 1) colliding with another reads as count 2, so its
+    // T-junction is never repaired, and decoding the key back into (a, b) —
+    // `b = k % 4294967296` — yields vertex ids that were never on that edge.
+    // Measured on a torus that is manifold by construction: 2.52 M vertices
+    // reported 210,422 phantom non-manifold edges, 3.74 M reported 819,608.
+    const eMap = new IntPairMap(Math.max(16, faces.length * 2));
+    let nE = 0;
+    let eLo = new Int32Array(faces.length * 3 + 16);
+    let eHi = new Int32Array(eLo.length);
+    let eCnt = new Int32Array(eLo.length);
+    const edgeSlot = (a, b) => {
+      const lo = a < b ? a : b, hi = a < b ? b : a;
+      const s = eMap.getOrSet(lo, hi, nE);
+      if (eMap.inserted) {
+        if (nE >= eLo.length) {
+          const grow = (o) => { const g = new Int32Array(o.length * 2); g.set(o); return g; };
+          eLo = grow(eLo); eHi = grow(eHi); eCnt = grow(eCnt);
+        }
+        eLo[nE] = lo; eHi[nE] = hi; nE++;
+      }
+      return s;
+    };
+    const edgeCount = (a, b) => {
+      const lo = a < b ? a : b, hi = a < b ? b : a;
+      const s = eMap.get(lo, hi);
+      return s === -1 ? 0 : eCnt[s];
+    };
+
     for (let fi = 0; fi < faces.length; fi++) {
       const f = faces[fi];
-      for (let e = 0; e < 3; e++) eCount.set(ekey(f[e], f[(e+1)%3]), (eCount.get(ekey(f[e], f[(e+1)%3])) || 0) + 1);
+      for (let e = 0; e < 3; e++) eCnt[edgeSlot(f[e], f[(e+1)%3])]++;
     }
     // Boundary edges (exactly one face) and the set of boundary vertices.
     const bverts = new Set();
-    for (const [k, c] of eCount) {
-      if (c !== 1) continue;
-      const b = k % 4294967296, a = (k - b) / 4294967296;
-      bverts.add(a); bverts.add(b);
+    for (let s = 0; s < nE; s++) {
+      if (eCnt[s] !== 1) continue;
+      bverts.add(eLo[s]); bverts.add(eHi[s]);
     }
     if (bverts.size === 0) break;
     const bvArr = [...bverts];
@@ -159,7 +209,7 @@ export function resolveTJunctions(geometry, opts = {}) {
       const f = faces[fi];
       for (let e = 0; e < 3; e++) {
         const a = f[e], b = f[(e+1)%3];
-        if ((eCount.get(ekey(a, b)) || 0) !== 1) continue;     // only boundary edges
+        if (edgeCount(a, b) !== 1) continue;                    // only boundary edges
         const ax = vx[a], ay = vy[a], az = vz[a];
         const ex = vx[b]-ax, ey = vy[b]-ay, ez = vz[b]-az;
         const elen2 = ex*ex + ey*ey + ez*ez;
@@ -220,4 +270,142 @@ export function resolveTJunctions(geometry, opts = {}) {
   g.setAttribute('position', new THREE.BufferAttribute(out, 3));
   g.setAttribute('normal',   new THREE.BufferAttribute(nrm, 3));
   return g;
+}
+
+/**
+ * Needle cleanup before refinement.
+ *
+ * A needle is a long triangle whose short edge is a tiny fraction of its long
+ * ones (CAD exports leave them, e.g. a 67 mm strip 0.35 µm wide at its foot).
+ * Refinement fills it with vertices in a strip narrower than the refinement
+ * spacing: with longest edge L split down to refineLength, the strip of width w
+ * is cut into about L / refineLength parts across, so distinct new vertices can
+ * lie only w · refineLength / L apart. Below the 10 nm weld cell of subdivision
+ * and displacement they merge, and the needle turns into degenerate triangles,
+ * non-manifold edges and a visible scar along its length.
+ *
+ * In every triangle that will be refined (longest edge L > refineLength), each
+ * edge shorter than `cell · safety · L / refineLength` (micrometres) is
+ * collapsed: both ends move onto one of them. The triangles that become
+ * degenerate are dropped. A flat triangle without a short edge (a cap: two
+ * acute angles, one near 180°) is left alone; it would need an edge flip.
+ *
+ * Returns null when there is no needle, or when the collapse would leave an
+ * edge with more than two faces the input did not have (then the input is
+ * used unchanged).
+ *
+ * @param {Float32Array} positions  non-indexed triangle soup (9 floats per triangle)
+ * @param {number} refineLength     the refinement's maximum edge length (mm)
+ * @param {number} [cell=1e-5]      weld cell of subdivision/displacement (mm)
+ * @param {number} [safety=4]       margin over the weld cell
+ * @returns {{ positions: Float32Array, keep: Uint32Array, collapsed: number } | null}
+ *          keep: the kept input triangle per output triangle, for the per-face and
+ *          per-corner arrays that index the input
+ */
+export function collapseNeedleEdges(positions, refineLength, cell = 1e-5, safety = 4) {
+  const corners = Math.floor(positions.length / 3);
+  const tris = Math.floor(corners / 3);
+  if (!(refineLength > 0) || tris === 0) return null;
+
+  // Weld the corners on the subdivision grid (1e5 = the 10 nm cell).
+  const map = new QuantizedPointMap(1 / cell, Math.min(corners, 1 << 22));
+  const id = new Int32Array(corners);
+  let nv = 0;
+  for (let c = 0; c < corners; c++) {
+    id[c] = map.getOrSet(positions[c * 3], positions[c * 3 + 1], positions[c * 3 + 2], nv);
+    if (map.inserted) nv++;
+  }
+
+  const parent = new Int32Array(nv);
+  for (let v = 0; v < nv; v++) parent[v] = v;
+  const find = (v) => { while (parent[v] !== v) { parent[v] = parent[parent[v]]; v = parent[v]; } return v; };
+
+  const len = (a, b) => Math.hypot(positions[a * 3] - positions[b * 3],
+    positions[a * 3 + 1] - positions[b * 3 + 1], positions[a * 3 + 2] - positions[b * 3 + 2]);
+  let collapsed = 0;
+  for (let t = 0; t < tris; t++) {
+    const c = t * 3;
+    const e0 = len(c, c + 1), e1 = len(c + 1, c + 2), e2 = len(c + 2, c);
+    const L = Math.max(e0, e1, e2);
+    if (L <= refineLength) continue;                  // not refined: no needle problem
+    const limit = cell * safety * L / refineLength;
+    const es = [[e0, c, c + 1], [e1, c + 1, c + 2], [e2, c + 2, c]];
+    for (const [e, a, b] of es) {
+      if (e >= limit) continue;
+      const ra = find(id[a]), rb = find(id[b]);
+      if (ra === rb) continue;
+      parent[rb] = ra;
+      collapsed++;
+    }
+  }
+  if (collapsed === 0) return null;
+
+  // Rebuild: merged corners take their root's position; degenerate triangles go.
+  const rootCorner = new Int32Array(nv).fill(-1);
+  for (let c = 0; c < corners; c++) if (find(id[c]) === id[c] && rootCorner[id[c]] < 0) rootCorner[id[c]] = c;
+  const keepList = [];
+  for (let t = 0; t < tris; t++) {
+    const a = find(id[t * 3]), b = find(id[t * 3 + 1]), c = find(id[t * 3 + 2]);
+    if (a !== b && b !== c && a !== c) keepList.push(t);
+  }
+  const keep = Uint32Array.from(keepList);
+  const out = new Float32Array(keep.length * 9);
+  for (let k = 0; k < keep.length; k++) {
+    for (let j = 0; j < 3; j++) {
+      const c = keep[k] * 3 + j;
+      const r = find(id[c]);
+      const src = r === id[c] ? c : rootCorner[r];
+      out[k * 9 + j * 3] = positions[src * 3];
+      out[k * 9 + j * 3 + 1] = positions[src * 3 + 1];
+      out[k * 9 + j * 3 + 2] = positions[src * 3 + 2];
+    }
+  }
+
+  // Safety: the collapse must not add edges with three or more faces.
+  const overfull = (triIds, rootOf) => {
+    const edges = new IntPairMap(Math.min(triIds.length * 3, 1 << 23));
+    const count = new Uint8Array(triIds.length * 3 + 1);
+    let next = 0, bad = 0;
+    for (const t of triIds) {
+      for (let j = 0; j < 3; j++) {
+        const a = rootOf(t * 3 + j), b = rootOf(t * 3 + (j + 1) % 3);
+        const slot = edges.getOrSet(Math.min(a, b), Math.max(a, b), next);
+        if (edges.inserted) next++;
+        if (++count[slot] === 3) bad++;
+      }
+    }
+    return bad;
+  };
+  const all = { length: tris, [Symbol.iterator]: function* () { for (let t = 0; t < tris; t++) yield t; } };
+  if (overfull(keep, (c) => find(id[c])) > overfull(all, (c) => id[c])) return null;
+
+  return { positions: out, keep, collapsed };
+}
+
+/**
+ * The pipeline input with the triangles `keep` lists (collapseNeedleEdges): new
+ * positions, and every per-face and per-corner array cut down to match.
+ */
+export function remapPipelineInput(input, positions, keep) {
+  const perCorner = (arr) => {
+    if (!arr) return arr;
+    const out = new arr.constructor(keep.length * 3);
+    for (let k = 0; k < keep.length; k++) for (let j = 0; j < 3; j++) out[k * 3 + j] = arr[keep[k] * 3 + j];
+    return out;
+  };
+  const perFace = (arr) => {
+    if (!arr) return arr;
+    const out = new arr.constructor(keep.length);
+    for (let k = 0; k < keep.length; k++) out[k] = arr[keep[k]];
+    return out;
+  };
+  return {
+    ...input,
+    positions,
+    faceWeights: perCorner(input.faceWeights),
+    softExclude: perCorner(input.softExclude),
+    layers: Array.isArray(input.layers)
+      ? input.layers.map((l) => ({ ...l, hardFaces: perFace(l.hardFaces), exclude: perCorner(l.exclude) }))
+      : input.layers,
+  };
 }
